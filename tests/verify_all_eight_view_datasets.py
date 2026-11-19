@@ -122,6 +122,7 @@ def run_four_view_dataset(dataset_path, pixel_size_um):
 
 if __name__ == '__main__':
     eight_view_datasets = [
+        (r'D:\images\谷神星\标准化\8视野圆弧求圆心\EdgeImage-11.19', 1.8),
         (r'D:\images\谷神星\标准化\8视野圆弧求圆心\EdgeImage_8', 1.8),
         (r'D:\images\谷神星\标准化\8视野圆弧求圆心\EdgeImage1_8', 1.8),
         (r'D:\images\谷神星\标准化\8视野圆弧求圆心\EdgeImage_1.5X_8', 3.0),
@@ -130,6 +131,16 @@ if __name__ == '__main__':
         (r'D:\images\谷神星\标准化\8视野圆弧求圆心\EdgeImage_2.5X_thick_8', 1.8),
         (r'D:\images\谷神星\标准化\EdgeImage', 1.8),
     ]
+
+    # 校验 D:\images\谷神星\标准化\8视野圆弧求圆心 下所有 8 视野目录均已被测试覆盖
+    eight_view_root = r'D:\images\谷神星\标准化\8视野圆弧求圆心'
+    covered = {os.path.normpath(p) for p, _ in eight_view_datasets}
+    for sub in sorted(os.listdir(eight_view_root)):
+        sub_path = os.path.join(eight_view_root, sub)
+        if os.path.isdir(sub_path):
+            img_count = sum(1 for f in os.listdir(sub_path) if f.lower().endswith(('.bmp', '.jpg')))
+            if img_count >= 8 and os.path.normpath(sub_path) not in covered:
+                raise RuntimeError(f"Discovered untested 8-view dataset folder: {sub_path}")
 
     four_view_datasets = [
         (r'D:\images\谷神星\标准化\8视野圆弧求圆心\EdgeImage=4', 1.8),
@@ -172,7 +183,7 @@ if __name__ == '__main__':
         print("-" * 95)
 
     if all_pass:
-        print("ALL 11 DATASETS (7 EIGHT-VIEW + 4 FOUR-VIEW) PASSED WITH 100% SUCCESS!")
+        print(f"ALL {len(eight_view_datasets) + len(four_view_datasets)} DATASETS ({len(eight_view_datasets)} EIGHT-VIEW + {len(four_view_datasets)} FOUR-VIEW) PASSED WITH 100% SUCCESS!")
     else:
         print("SOME DATASETS FAILED!")
         raise SystemExit(1)

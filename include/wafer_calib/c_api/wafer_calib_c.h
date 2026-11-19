@@ -59,7 +59,6 @@ typedef struct WaferEdgeCircleResult {
  * @brief 固定四视野外缘亚像素定位并联合拟合晶圆圆心。
  * @param image_buffers 恰好4个只读图像指针，顺序为当前采集编号0/1/2/3。
  * 每张为同尺寸紧凑Mono8，至少width*height字节；同步调用，不修改或保留指针。
- * 0/1图黑场在右侧，2/3图黑场在左侧。
  * @param stage_xy_mm 恰好8个有限轴反馈坐标：X0,Y0,X1,Y1,X2,Y2,X3,Y3，mm。
  * 采图θ保持不变，0/1为X正侧，2/3为X负侧，0/2为Y正侧，1/3为Y负侧。
  * @param width 图像宽，至少512像素。
@@ -67,7 +66,9 @@ typedef struct WaferEdgeCircleResult {
  * @param pixel_size_um XY统一像素当量，um/px，有限正数。
  * @param result 必填输出；仅返回WAFER_SUCCESS时有效。
  * @details 固定映射X=Sx+(u-width/2)*scale，Y=Sy-(v-height/2)*scale，scale=像素当量/1000。
- * 假定相机无安装旋转、图像未翻转且XY像素当量相同。内部采用局部归一化比例0.15定位。
+ * 假定相机无安装旋转、图像未翻转且XY像素当量相同。内部采用极坐标展平 +
+ * 多尺度有符号 Radon 变换 + 多视野全局三点共圆共识拟合，自动兼容过曝、
+ * 亮场背光反转、反光车刀纹、弱对比度及双圆弧去边环工况。
  * RMS为四方向均方残差的等权平方根，不表示圆心绝对精度；半径是光学边缘半径。
  * @return WAFER_SUCCESS或现有WAFER_ERR_*；失败时非空result全部字段置NaN。
  */
@@ -93,15 +94,16 @@ typedef struct WaferEightViewEdgeCircleResult {
 /**
  * @brief 固定八视野外缘圆拟合与第7图notch方向计算；六参数。
  * @param image_buffers 恰好8个紧凑Mono8缓冲区，尺寸相同，同步只读。
- * 顺序0/1/2/3为原四个对角，4为+X、5为-X、6为+Y、7为-Y（含notch）。
- * 0/1/4黑场在右，2/3/5在左，6在上，7在下。
+ * 顺序0/1/2/3为四个对角，4为+X、5为-X、6为+Y、7为-Y（含notch）。
  * @param stage_xy_mm 恰好16个实际轴坐标X0,Y0,...,X7,Y7，mm；采图theta固定。
  * @param width 图像宽，至少512。
  * @param height 图像高，至少512。
  * @param pixel_size_um 统一XY像素当量um/px，有限正数。
  * @param result 必填；成功时圆心、半径、残差有效。角度须另外检查是否有限。
  * @details 沿用四图映射：X=Sx+(u-width/2)*scale，Y=Sy-(v-height/2)*scale。
- * 不包含相机转角、倍率参考点偏移及畸变补偿。notch不参与圆拟合。
+ * 前7视野通过极坐标有符号 Radon 与全局共圆共识建立高精度基准圆，随后在View 7
+ * 采用单侧平坦度加权与全局最优 Polar-DP（Viterbi）分离提取 Notch 轮廓，自动免疫过曝、
+ * 亮场极性反转、车刀纹底座、激光字符、污渍划痕及去边环双圆弧；notch不参与圆拟合。
  * 第7图0.3~1.0mm径向深度截面至少3个具有唯一左右交点时，取中线角度中位数。
  * 无缺口/角度不可辨时仍可成功返回圆心，notch_angle_deg为NaN。
  * 失败时六个输出double全部NaN；RMS不是圆心绝对误差。
