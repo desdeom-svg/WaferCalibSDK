@@ -73,11 +73,11 @@ struct AxisPixelCalibResult {
 class AxisPixelCalibrationModule {
 public:
     /**
-     * @brief 基于 9 张网格图像与起始步长配置执行 9 点标定
-     * @param mono8_images 输入 9 张连续内存 Mono8 灰度图 (按 Mark_0 ~ Mark_8 顺序)
+     * @brief 基于网格图像与起始步长配置执行多点轴-像素标定
+     * @param mono8_images 输入连续内存 Mono8 灰度图 (按 Mark_0 ~ Mark_8 顺序；允许少量超视野无圆帧被自动忽略)
      * @param config 标定配置参数 (起始轴位置、步长、方向与物镜代号)
      * @param result 输出标定结果与解算矩阵
-     * @param diagnostic_bgr 输出高分辨率工业诊断大图 (传 empty 则不生成)
+     * @param diagnostic_bgr 输出高分辨率工业诊断大图 (diag_w <= 0 或 diag_h <= 0 时跳过生成)
      * @param diag_w 诊断图宽度 (默认 3000)
      * @param diag_h 诊断图高度 (默认 2400)
      * @return Status 执行状态
@@ -92,12 +92,14 @@ public:
     );
 
     /**
-     * @brief 基于 9 张图像与显式指定轴坐标执行 9 点标定
-     * @param mono8_images 输入 9 张 Mono8 图像
-     * @param axis_pts 9 个点对应的机械轴绝对坐标 (X, Y)
+     * @brief 基于多张图像与显式指定轴坐标执行跨倍率鲁棒轴-像素标定
+     * @details 支持 >= 4 组点位，自动通过多尺度无阈值检测、跨帧仿射共识与引导窄带补提，
+     *          精准锁定同一物理主圆特征并自动忽略超出视野的无圆异常帧，同时拦截辅助点阵误配混叠。
+     * @param mono8_images 输入 Mono8 图像列表 (>= 4 张，尺寸一致)
+     * @param axis_pts 与图像一一对应的机械轴绝对坐标 (X, Y)
      * @param objective_id 物镜代号
      * @param result 输出标定结果
-     * @param diagnostic_bgr 输出高分辨率工业诊断大图
+     * @param diagnostic_bgr 输出高分辨率工业诊断大图 (diag_w <= 0 或 diag_h <= 0 时跳过生成)
      * @param diag_w 诊断图宽
      * @param diag_h 诊断图高
      * @return Status 执行状态
@@ -113,7 +115,9 @@ public:
     );
 
     /**
-     * @brief 单张图像高精度提取微标小圆亚像素中心
+     * @brief 单张图像跨倍率无绝对阈值提取微标小圆亚像素中心
+     * @details 采用倍频程 Top-Hat/Black-Hat 金字塔、一阶平面去趋势双环 SNR 验真、
+     *          正交十字臂上下文评分与尺度归一化有符号径向边缘拟合，自动兼容不同倍率与极性。
      * @param mono8 输入 Mono8 图像
      * @param dot_center 输出小圆亚像素中心
      * @param dot_radius 输出小圆亚像素拟合半径

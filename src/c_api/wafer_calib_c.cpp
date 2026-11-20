@@ -852,54 +852,16 @@ static int getOrLoadAxisPixelModel(
     return WAFER_SUCCESS;
 }
 
-int Wafer_CalibrateAxisPixelGrid(
-    const unsigned char** mono8_buffers,
-    int image_count,
-    int width,
-    int height,
-    double initial_axis_x,
-    double initial_axis_y,
-    double step_size_mm,
+static int finalizeAxisPixelCalibrationOutput(
+    const wafer_calib::AxisPixelCalibResult& cpp_res,
+    const cv::Mat& diag,
     const char* output_calib_json_path,
     double* out_pixel_scale_x_um,
     double* out_pixel_scale_y_um,
     unsigned char* diagnostic_bgr,
-    int diag_width,
-    int diag_height
+    int dw,
+    int dh
 ) {
-    if (!mono8_buffers || image_count != 9 || width <= 0 || height <= 0 || std::abs(step_size_mm) < 1e-9) {
-        return WAFER_ERR_INVALID_PARAM;
-    }
-
-    std::vector<cv::Mat> images;
-    images.reserve(9);
-    for (int i = 0; i < 9; ++i) {
-        if (!mono8_buffers[i]) {
-            return WAFER_ERR_IMAGE_EMPTY;
-        }
-        images.push_back(cv::Mat(height, width, CV_8UC1, const_cast<unsigned char*>(mono8_buffers[i])));
-    }
-
-    wafer_calib::AxisPixelGridConfig cpp_cfg;
-    cpp_cfg.initial_axis_x = initial_axis_x;
-    cpp_cfg.initial_axis_y = initial_axis_y;
-    cpp_cfg.step_size_mm = step_size_mm;
-    cpp_cfg.axis_direction_x = 1;
-    cpp_cfg.axis_direction_y = 1;
-    cpp_cfg.objective_id = "";
-
-    wafer_calib::AxisPixelCalibResult cpp_res;
-    cv::Mat diag;
-    const int dw = (diag_width > 0) ? diag_width : 3000;
-    const int dh = (diag_height > 0) ? diag_height : 2400;
-
-    wafer_calib::Status st = wafer_calib::AxisPixelCalibrationModule::calibrateGrid(
-        images, cpp_cfg, cpp_res, diag, dw, dh
-    );
-    if (!st.ok()) {
-        return statusToCErrorCode(st);
-    }
-
     if (out_pixel_scale_x_um) {
         *out_pixel_scale_x_um = cpp_res.pixel_scale_x_um;
     }
@@ -908,7 +870,7 @@ int Wafer_CalibrateAxisPixelGrid(
     }
 
     if (output_calib_json_path && output_calib_json_path[0] != '\0') {
-        st = wafer_calib::AxisPixelCalibrationModule::saveCalibrationJson(output_calib_json_path, cpp_res);
+        wafer_calib::Status st = wafer_calib::AxisPixelCalibrationModule::saveCalibrationJson(output_calib_json_path, cpp_res);
         if (!st.ok()) {
             return statusToCErrorCode(st);
         }
@@ -947,17 +909,153 @@ int Wafer_CalibrateAxisPixelGrid(
         }
     }
 
-    if (diagnostic_bgr && !diag.empty()) {
+    if (diagnostic_bgr && !diag.empty() && dw > 0 && dh > 0) {
         if (diag.cols == dw && diag.rows == dh) {
-            std::memcpy(diagnostic_bgr, diag.data, dw * dh * 3);
+            std::memcpy(diagnostic_bgr, diag.data, static_cast<size_t>(dw) * static_cast<size_t>(dh) * 3);
         } else {
             cv::Mat resized;
             cv::resize(diag, resized, cv::Size(dw, dh));
-            std::memcpy(diagnostic_bgr, resized.data, dw * dh * 3);
+            std::memcpy(diagnostic_bgr, resized.data, static_cast<size_t>(dw) * static_cast<size_t>(dh) * 3);
         }
     }
 
     return WAFER_SUCCESS;
+}
+
+int Wafer_CalibrateAxisPixelGrid(
+    const unsigned char** mono8_buffers,
+    int image_count,
+    int width,
+    int height,
+    double initial_axis_x,
+    double initial_axis_y,
+    double step_size_mm,
+    const char* output_calib_json_path,
+    double* out_pixel_scale_x_um,
+    double* out_pixel_scale_y_um,
+    unsigned char* diagnostic_bgr,
+    int diag_width,
+    int diag_height
+) {
+    if (!mono8_buffers || image_count != 9 || width <= 0 || height <= 0 || std::abs(step_size_mm) < 1e-9) {
+        return WAFER_ERR_INVALID_PARAM;
+    }
+
+    std::vector<cv::Mat> images;
+    images.reserve(9);
+    for (int i = 0; i < 9; ++i) {
+        if (!mono8_buffers[i]) {
+            return WAFER_ERR_IMAGE_EMPTY;
+        }
+        images.push_back(cv::Mat(height, width, CV_8UC1, const_cast<unsigned char*>(mono8_buffers[i])));
+    }
+
+    wafer_calib::AxisPixelGridConfig cpp_cfg;
+    cpp_cfg.initial_axis_x = initial_axis_x;
+    cpp_cfg.initial_axis_y = initial_axis_y;
+    cpp_cfg.step_size_mm = step_size_mm;
+    cpp_cfg.axis_direction_x = 1;
+    cpp_cfg.axis_direction_y = 1;
+    cpp_cfg.objective_id = "";
+
+    wafer_calib::AxisPixelCalibResult cpp_res;
+    cv::Mat diag;
+    const int dw = diagnostic_bgr ? ((diag_width > 0) ? diag_width : 3000) : 0;
+    const int dh = diagnostic_bgr ? ((diag_height > 0) ? diag_height : 2400) : 0;
+
+    wafer_calib::Status st = wafer_calib::AxisPixelCalibrationModule::calibrateGrid(
+        images, cpp_cfg, cpp_res, diag, dw, dh
+    );
+    if (!st.ok()) {
+        return statusToCErrorCode(st);
+    }
+
+    return finalizeAxisPixelCalibrationOutput(
+        cpp_res, diag, output_calib_json_path,
+        out_pixel_scale_x_um, out_pixel_scale_y_um,
+        diagnostic_bgr, dw, dh
+    );
+}
+
+int Wafer_DetectAxisCalibMarkerDot(
+    const unsigned char* mono8_buffer,
+    int width,
+    int height,
+    double* out_center_x,
+    double* out_center_y,
+    double* out_radius_px
+) {
+    if (!mono8_buffer || width <= 0 || height <= 0 || !out_center_x || !out_center_y) {
+        return WAFER_ERR_INVALID_PARAM;
+    }
+
+    const cv::Mat mono8(height, width, CV_8UC1, const_cast<unsigned char*>(mono8_buffer));
+    wafer_calib::Point2D center;
+    double radius_px = 0.0;
+    wafer_calib::Status st = wafer_calib::AxisPixelCalibrationModule::detectMarkerDot(mono8, center, radius_px);
+    if (!st.ok()) {
+        return statusToCErrorCode(st);
+    }
+
+    *out_center_x = center.x;
+    *out_center_y = center.y;
+    if (out_radius_px) {
+        *out_radius_px = radius_px;
+    }
+    return WAFER_SUCCESS;
+}
+
+int Wafer_CalibrateAxisPixelPoints(
+    const unsigned char** mono8_buffers,
+    const double* axis_xy_mm,
+    int point_count,
+    int width,
+    int height,
+    const char* output_calib_json_path,
+    double* out_pixel_scale_x_um,
+    double* out_pixel_scale_y_um,
+    unsigned char* diagnostic_bgr,
+    int diag_width,
+    int diag_height
+) {
+    if (!mono8_buffers || !axis_xy_mm || point_count < 4 || width <= 0 || height <= 0) {
+        return WAFER_ERR_INVALID_PARAM;
+    }
+
+    std::vector<cv::Mat> images;
+    std::vector<wafer_calib::Point2D> axis_pts;
+    images.reserve(point_count);
+    axis_pts.reserve(point_count);
+    for (int i = 0; i < point_count; ++i) {
+        if (!mono8_buffers[i]) {
+            return WAFER_ERR_IMAGE_EMPTY;
+        }
+        const double ax = axis_xy_mm[2 * i];
+        const double ay = axis_xy_mm[2 * i + 1];
+        if (!std::isfinite(ax) || !std::isfinite(ay)) {
+            return WAFER_ERR_INVALID_PARAM;
+        }
+        images.push_back(cv::Mat(height, width, CV_8UC1, const_cast<unsigned char*>(mono8_buffers[i])));
+        axis_pts.emplace_back(ax, ay);
+    }
+
+    wafer_calib::AxisPixelCalibResult cpp_res;
+    cv::Mat diag;
+    const int dw = diagnostic_bgr ? ((diag_width > 0) ? diag_width : 3000) : 0;
+    const int dh = diagnostic_bgr ? ((diag_height > 0) ? diag_height : 2400) : 0;
+
+    wafer_calib::Status st = wafer_calib::AxisPixelCalibrationModule::calibratePoints(
+        images, axis_pts, "", cpp_res, diag, dw, dh
+    );
+    if (!st.ok()) {
+        return statusToCErrorCode(st);
+    }
+
+    return finalizeAxisPixelCalibrationOutput(
+        cpp_res, diag, output_calib_json_path,
+        out_pixel_scale_x_um, out_pixel_scale_y_um,
+        diagnostic_bgr, dw, dh
+    );
 }
 
 int Wafer_TransformPixelToAxis(

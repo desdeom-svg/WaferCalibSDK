@@ -635,6 +635,55 @@ WAFER_API int Wafer_TransformAxisToPixel(
 );
 
 /**
+ * @brief 单张图像跨倍率无绝对阈值提取 9 点标定微标圆亚像素中心与半径。
+ * @param mono8_buffer 输入 Mono8 灰度图像缓冲区，长度为 width * height 字节。
+ * @param width 图像宽度，单位：像素。
+ * @param height 图像高度，单位：像素。
+ * @param out_center_x 输出微标圆心 X 像素坐标。
+ * @param out_center_y 输出微标圆心 Y 像素坐标。
+ * @param out_radius_px 可选输出微标圆亚像素半径，单位：像素；传 NULL 表示不获取。
+ * @return WAFER_SUCCESS，或 WAFER_ERR_FEATURE_NOT_FOUND（无圆/超出视野），或其它 WAFER_ERR_* 错误码。
+ */
+WAFER_API int Wafer_DetectAxisCalibMarkerDot(
+    const unsigned char* mono8_buffer,
+    int width,
+    int height,
+    double* out_center_x,
+    double* out_center_y,
+    double* out_radius_px
+);
+
+/**
+ * @brief 基于任意 >= 4 组图像与显式机械轴绝对坐标执行跨倍率鲁棒轴-像素标定。
+ * @note 自动通过跨帧仿射共识与物理自检匹配同一物理主圆，自动忽略超出视野的无圆异常帧并拒绝辅助点阵误配。
+ * @param mono8_buffers point_count 张同尺寸 Mono8 灰度图指针数组。
+ * @param axis_xy_mm 恰好 2 * point_count 个机械轴绝对坐标 [X0, Y0, X1, Y1, ...]，单位：mm。
+ * @param point_count 输入点位与图像数量，至少为 4（典型为 9）。
+ * @param width 图像宽度，单位：像素。
+ * @param height 图像高度，单位：像素。
+ * @param output_calib_json_path 输出标定配方 JSON 文件路径（传 NULL 或空字符串时不写盘）。
+ * @param out_pixel_scale_x_um 可选输出 X 方向像元物理当量（um/px）；传 NULL 表示不获取。
+ * @param out_pixel_scale_y_um 可选输出 Y 方向像元物理当量（um/px）；传 NULL 表示不获取。
+ * @param diagnostic_bgr 可选输出综合诊断大图缓冲区（3 通道 BGR，diag_width * diag_height * 3 字节；传 NULL 表示不生成）。
+ * @param diag_width 诊断图宽度（如 3000）。
+ * @param diag_height 诊断图高度（如 2400）。
+ * @return WAFER_SUCCESS 或 WAFER_ERR_* 错误码。
+ */
+WAFER_API int Wafer_CalibrateAxisPixelPoints(
+    const unsigned char** mono8_buffers,
+    const double* axis_xy_mm,
+    int point_count,
+    int width,
+    int height,
+    const char* output_calib_json_path,
+    double* out_pixel_scale_x_um,
+    double* out_pixel_scale_y_um,
+    unsigned char* diagnostic_bgr,
+    int diag_width,
+    int diag_height
+);
+
+/**
  * @brief 平场标定质量评估指标结构体
  */
 typedef struct WaferFlatFieldMetrics {

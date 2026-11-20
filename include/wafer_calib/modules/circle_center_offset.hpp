@@ -26,7 +26,11 @@ class CircleCenterOffsetModule {
 public:
     /**
      * @brief 在 Mono8 图像中检测圆形目标，计算圆中心与图像中心的差值，并输出诊断标注图
-     * @param mono8 输入 Mono8 灰度图像
+     * @details 采用二进高斯金字塔多尺度 MORPH_RECT 顶帽/黑帽与零绝对阈值候选提议，结合 360° 边缘过渡宽度
+     *          自适应的 180 射线亚像素定界、确定性 RANSAC + Chernov Taubin + Gauss-Newton 拟合、
+     *          8 扇区封闭性、一阶平面去趋势校验及十字臂拓扑先验筛选，兼容 1.5X~20X+ 全倍率、明暗极性反转、
+     *          过曝、弱对比、强光照渐变、重度离焦及部分遮挡等复杂工况。
+     * @param mono8 输入 Mono8 灰度图像（仅支持 CV_8UC1，只读不修改）
      * @param result 输出圆检测及中心差值计算结果
      * @param result_bgr 输出 BGR 标注图（由模块内部创建或写入）
      * @return Status 执行状态

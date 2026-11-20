@@ -72,3 +72,98 @@
 ## 4. 接口与 ABI 兼容性保障
 - 严格保留 [`wafer_calib_c.h`](file:///d:/Projects/opencvProject/WaferCalibSDK/include/wafer_calib/c_api/wafer_calib_c.h) 中 `Wafer_FindFourViewEdgeCircle`（`WaferEdgeCircleResult`，40 字节）与 `Wafer_FindEightViewEdgeCircle`（`WaferEightViewEdgeCircleResult`，48 字节）的函数签名、调用约定、结构体内存布局、参数校验逻辑、只读输入保障及失败全字段置 `NaN` 行为。
 - 已完成编译构建 `build/Release/WaferCalibSDK.dll`，并同步更新部署至 `docs/WaferCalibSDK.dll` 与 `output/CircleCenterOffsetTool/WaferCalibSDK.dll`。
+
+
+---
+
+# 9 点标定（轴像素标定）多倍率全场景系统性重构方案
+
+## 1. 全倍率实拍数据集排查与旧算法七大结构性弊端
+
+### 1.1 实拍样本深度分析（7 组 63 张 4096×4096 Mono8）
+核查 `D:\images\谷神星\标准化\9点标定` 全部图像，涵盖不同倍镜与多种恶劣光学成像条件：
+1. **`AxisPixelCalibration`（历史 5X，step = 1.65 mm）**：背景灰度 66~78，目标圆点 96~112，半径 `R ≈ 26 px`；`M1/M8` 视野存在低灰度脏污斑点（`R ≈ 20 px`，77→28）；`M3` 显著离焦；旧版 JSON `M3` 残差高达 `7.844 um (8.709 px)`，全局 `RMS = 2.631 um`。
+2. **`AxisPixelCalibration2`（历史 5X，step = 1.65 mm）**：偏暗低照度，背景 50~61，目标 76~91，半径 `R ≈ 26 px`，`M1/M8` 同样存在暗污点。
+3. **`AxisPixelCalibration3\1Dot5X`（step = 0.4 mm）**：极高亮度过曝（背景 ~208，圆点饱和 `255`），主圆微小（`R ≈ 7.5 px`）；**旧 DLL 直接失败返回 `code = 4`**。
+4. **`AxisPixelCalibration3\2Dot5X`（step = 3.2 mm）**：过曝（背景 ~200，圆点 `255`），十字中心主圆 `R ≈ 13 px`，周边存在约 16 个辅助圆点（`R ≈ 5.5 px`）；**旧 DLL 返回 `code = 4`**。
+5. **`AxisPixelCalibration3\5X`（step = 1.65 mm）**：过曝（背景 ~207，圆点 `255`），主圆 `R ≈ 27 px`，其中 `M6/M7/M8` 主圆紧邻图像顶边（`y ≈ 52 px`），周边含辅助圆点 `R ≈ 12 px`。
+6. **`AxisPixelCalibration3\10X`（step = 0.8 mm）**：正常曝光（背景 ~138，圆点 ~230），主圆 `R ≈ 52 px`，角隅存在辅助点 `R ≈ 23 px`；**旧 DLL 静默误检辅助点，返回 `code = 0` 但像素当量完全错乱为 `sx = 0.4506, sy = 2.9231 um/px`**。
+7. **`AxisPixelCalibration3\20X`（机台步长误设为 `2.7 mm`）**：20X 像素当量约 `0.225 um/px`，满视野仅约 `0.92 mm × 0.92 mm`。由于 `2.7 mm >> 0.92 mm`，`M0` 拍到离焦主圆（`R ≈ 98 px`），`M1/M3/M5/M7` 视野内仅有巨幅大白十字臂边带而**完全无圆**，`M2/M4/M6/M8` 则分别落入四个不同象限的角隅辅助圆点（`R ≈ 37 ~ 49 px`，且 `M2/M4` 存在像散、`M6` 边缘有局部缺损）；**旧 DLL 返回 `code = 4`**。
+
+### 1.2 旧版 [`axis_pixel_calibration.cpp`](file:///d:/Projects/opencvProject/WaferCalibSDK/src/modules/axis_pixel_calibration.cpp) 方法层面七大弊端
+1. **5X 专属尺度硬编码**：固定 DoG 核、固定连通域面积上下限、固定裁剪框与 `26.5 px` 先验评分，在 `1.5X`（`R ≈ 7.5 px`）、`2.5X`（`R ≈ 13 px`）、`10X`（`R ≈ 52 px`）与 `20X`（`R ≈ 98 px`）下系统性失效或误锁辅助点。
+2. **全局百分位阈值被十字臂与大亮块劫持**：旧版基于 `98% ~ 99.5%` 全局灰度分位数二值化；当十字臂面积远大于圆点或图像过曝时，阈值被大面积白条带拉高或拉穿。
+3. **`fitCircleTaubin` 数学公式缺陷**：`A0` 计算项 `Var_z * Cov_xy` 漏减 `Mz * Mz` 耦合项，小张角或局部噪声下引入系统性拟合偏置。
+4. **未按尺度自适应平滑的原始 3×3 Sobel 梯度取无符号极值**：对离焦缓坡边缘（如 `AxisPixelCalibration M3` 或 `20X M0`）极易触发多峰或噪声偏移，缺乏亚像素抛物线拟合与符号极性方向一致性约束。
+5. **缺乏拓扑上下文与极性统一校验**：未利用主标记圆周围正交/斜交十字臂先验区分主圆与辅助点，也缺乏圆形度与背景差异度自适应校验。
+6. **无跨视野多帧仿射共识与防混叠拦截**：单帧检出后直接全量最小二乘，既不能容忍少数超视野无圆帧，也无法拦截如 `20X` 跨不同物理点形成的混叠假标定解。
+7. **`orthogonality_skew_deg` 计算受 ±180° 跨越污染**：当安装旋转角接近 `-180°`（如 `AxisPixelCalibration3` 全组），传统角度差值未考虑向量正交点积周期包裹，导致正交度偏差报错。
+
+---
+
+## 2. 新一代多尺度无阈值 9 点标定核心架构
+
+在保持 [`axis_pixel_calibration.hpp`](file:///d:/Projects/opencvProject/WaferCalibSDK/include/wafer_calib/modules/axis_pixel_calibration.hpp) 与 [`wafer_calib_c.h`](file:///d:/Projects/opencvProject/WaferCalibSDK/include/wafer_calib/c_api/wafer_calib_c.h) 既有 C ABI 100% 兼容的前提下，在 [`axis_pixel_calibration.cpp`](file:///d:/Projects/opencvProject/WaferCalibSDK/src/modules/axis_pixel_calibration.cpp) 构建四级鲁棒算法链：
+
+1. **精确圆拟合底座（`fitCircleTaubin`）**：
+   - 修复 Chernov Taubin 正交代数矩公式，并在收敛后叠加 10 次 Gauss-Newton 几何距离精化（直接最小化 $\sum (r_i - R)^2$）。
+2. **6 级倍频程可分离形态学顶帽/黑帽金字塔（`detectMarkerDotCandidates`）**：
+   - 使用可分离 `MORPH_RECT`（$O(1)$ 复杂度，单张 4K 图像仅需约 `18~25 ms`）覆盖 `R = 4 px ~ 220 px` 连续尺度空间，同步提取正（暗底亮圆）与负（亮底暗圆）双极性局部相对结构极值，彻底脱离绝对灰度依赖与大面积十字臂的面积劫持。
+3. **尺度自适应 120 射线精细定界与双物理防伪门控（`refineAndVerifyCircle`）**：
+   - 按候选半径缩放高斯平滑核（$\sigma \propto R$）与径向双边阶跃步距，在 120 条 360° 射线上搜索同极性最大有符号一阶差分并做 3 点抛物线亚像素定位，经 MAD 迭代权重迭代求解精确圆心与半径。
+   - **8 扇区 360° 封闭性校验**：将 120 射线均分为 8 扇区（每扇区 15 射线），要求有效在界扇区不少于 6 个且至少 `(valid_sec_cnt - 1)` 个扇区的中位梯度峰达到全局 80 分位峰值的 `28%`（下限 `2.5`），从几何完备性上杜绝直线台阶边、划痕、L 型拐角等非闭合边界伪响应（彻底拦截 `20X M7` 十字臂垂直台阶边旁的假斑点）。
+   - **一阶背景平面去趋势、斜坡跨度抑伪与核区平整度校验**：对外环局部拟合一阶倾斜平面消除强烈线性光照渐变，剔除背景平面跨直径斜坡总跨度过大（`plane_span > 0.85 * contrast + 8.0`）的明暗大台阶虚高样本；验证局部 `SNR >= 4.5`、`contrast >= 8.0`、核心平坦覆盖率 `core_ok >= 0.80` 及内部离散度 `in_mad <= max(0.20 * contrast, 1.5 * out_mad)`。
+   - **十字臂上下文拓扑评分**：统计圆周外 `1.5R ~ 5.5R` 范围内 0°/90°/180°/270° 主轴及 ±45° 对角线上同极性十字臂存在证据，大幅拉升主标记圆优先级（准确区分 `2.5X / 5X / 10X` 主圆与辅助点）。
+4. **跨视野物理共识、缺帧容错与防混叠校验（`calibratePoints` + `renderDiagnostic`）**：
+   - 将各帧合法候选按**极性一致性 + 降序半径聚类**分组，确保优先锁定公共主十字圆（`10X` 优先锁定 `R≈52px` 组）。
+   - 在有效标定帧（最少仅需 4 帧即可建仿射模型）中通过**最大面积非共线三点仿射共识**筛选几何内点，并对视野内的未检出帧或被污染帧按共识仿射预测位置进行局部导向复检（自动消除 `AxisPixelCalibration M1/M3/M8` 暗污点与离焦影响）。
+   - **跨视野防混叠卫士**：检验所有共识点（`>= 4` 个且轴坐标非共线）、最大/重投影残差与仿射退化率，拒绝如 `20X` 跨多倍视野误拍不同角隅辅助圆点所导致的错误标定输出（返回明确错误码，同时逐帧检测接口 [`Wafer_DetectAxisCalibMarkerDot`](file:///d:/Projects/opencvProject/WaferCalibSDK/include/wafer_calib/c_api/wafer_calib_c.h) 可精准返回每帧是否有圆及精确圆心/半径）。
+   - **正确正交斜偏角度**：利用旋转后的图像 $u, v$ 基向量夹角余弦点积计算 `orthogonality_skew_deg`，彻底消除 `-180°` 安装角附近的符号突变误差。
+   - **自适应诊断大图（`renderDiagnostic`）**：按 `clamp(5*R, 120, 600)` 自适应裁剪放大每个网格单元，清晰标识 `NO CIRCLE / IGNORED` 超视野无圆空帧，采用轴边界归一化坐标系渲染高精度残差矢量分布图。
+
+
+---
+
+# `Wafer_FindCircleCenterOffset`（圆中心与图像中心差值）全尺度鲁棒重构方案
+
+## 1. 背景与旧版算法缺陷定位
+
+对用户提供的 [`images/求圆中心与图像中心的差值/20261120/20X.bmp`](file:///d:/Projects/opencvProject/WaferCalibSDK/images/求圆中心与图像中心的差值/20261120/20X.bmp)（4096×4096 Mono8）、历史目录 `20260822_0`（48 张 2048×2048）及跨倍率数据集进行深入实测分析后，发现旧版 [`circle_center_offset.cpp`](file:///d:/Projects/opencvProject/WaferCalibSDK/src/modules/circle_center_offset.cpp) 虽然在 `20261120/20X.bmp` 上能返回 `ret = 0`，但方法层面存在以下结构性缺陷：
+
+1. **固定 `DoG(9, 65)` 空心化与边缘暗斑粘连**：
+   - `20261120/20X.bmp` 的亮圆半径 `R ≈ 108 px`（直径约 `216 px`），远超 `GaussianBlur(65, 65, 15.0)` 尺度，使目标被差分为空心亮环；圆周内侧 `r ≈ 103..107 px` 处天然存在一圈腐蚀微暗斑，`DoG` 阈值分割轮廓直接沿着暗斑向内凹陷咬边，导致实测 `Circ = 0.722`、`RMS = 0.742 px`、拟合中心左偏且半径缩水至 `107.228 px`。
+2. **`98%~99.5%` 全局直方图高响应分位数被大目标/十字臂劫持**：
+   - 遇到过曝 `205->255` 十字臂或巨型目标时，前 `0.5%~2%` 高响应像素被条臂独占，圆形特征直接漏检（`code = 4`）。
+3. **固定面积、半径硬阈值与全图 4K/2K 计算冗余**：
+   - 旧版写死 `area < 250`、`fit_r < 10.0`，导致 `1.5X`（`R ≈ 7.5 px`）及微小点全军覆没；同时在 `4096×4096` 上单帧耗时高达 `213.2 ms`。
+4. **轮廓整数化 Kåsa 拟合、缺乏遮挡 RANSAC 与形状防伪**：
+   - 在半径 `R = 320 px` 叠加边缘单点脏污时，腐蚀/闭合切口与最小二乘外弧被脏污切断（误差 `312.9 px`）；对微弱对比度加噪声（`dI = 12, sigma = 3`）直接漏检；正方形、噪声斑等缺少谐波形态与背景平面抑伪门槛。
+5. **高分辨率标注可读性差**：
+   - 4096×4096 图像上仍使用固定 `0.55~0.75` 号字体和 `40 px` 十字，缩小全图时 HUD 几乎不可见。
+
+---
+
+## 2. 新一代三阶段统一重构架构
+
+在保持 [`circle_center_offset.hpp`](file:///d:/Projects/opencvProject/WaferCalibSDK/include/wafer_calib/modules/circle_center_offset.hpp) 与 [`wafer_calib_c.h`](file:///d:/Projects/opencvProject/WaferCalibSDK/include/wafer_calib/c_api/wafer_calib_c.h) 中 C/C++ ABI 与只读契约 100% 不变的前提下，在 [`circle_center_offset.cpp`](file:///d:/Projects/opencvProject/WaferCalibSDK/src/modules/circle_center_offset.cpp) 构建三阶段算法链：
+
+### 阶段 1：二进高斯金字塔多尺度候选提议（`proposeCircleCandidates` + `sampleMedianMad`）
+- **空白图极速拒识**：全局极差 `g_max - g_min < 6.0` 在 `< 0.5 ms` 内直接拦截纯白/纯黑无特征图。
+- **高效倍频程金字塔与延迟 `lvl=0` 策略**：建立 `pyr[0..5]`（最低分辨率下限 `128 px`），对于 `max(W, H) >= 2500` 超大图优先从 `lvl = 1`（`2048×2048`）向下搜索（`lvl = 1` 采用 `ks ∈ {15, 31}`、`r_lo_l = 2.0`，已无缝覆盖全图 `R ∈ [4.0, 48.0] px` 且无需再加 `GaussianBlur`），跳过 `4K` 原图形态学，仅当无候选验证通过时才触发 `lvl = 0`（`ks = {15}`）补检极小目标，将 `4096×4096` 耗时从 `213.2 ms` 降至 **`68.1 ms`**。
+- **双极性可分离形态学 + 最粗层平面去趋势 + 大占空比基线**：每层运行 `MORPH_RECT` Top-Hat / Black-Hat，最粗层额外叠加一阶最小二乘平面去趋势差分图；`sampleMedianMad` 在检测到 `q50 > 0.25 * max_val` 时自动切换 `q15` 低尾基线，确保占空比超过 `50%` 的巨圆（如 `Giant R=420` 占 `52.8%` 面积）完整成块提取。
+
+### 阶段 2：边缘宽度自适应 180 射线精定位与多维物理防伪（`refineAndVerifyCircle`）
+- **实测光学边缘宽度 `w_edge`**：对每个粗候选沿 360° 采样计算**角度中位径向剖面**（对局部暗斑与 25% 遮挡天然鲁棒），在 `1 px` 高斯一阶导数上求半高全宽 `w_edge`，自适应确定平滑宽度 `sig_r = clamp(0.22 * w_edge, 0.85, 5.0)` 与差分步距 `step_px = clamp(0.30 * w_edge, 1.0, 5.0)` —— 在 `20X.bmp` 上避开内侧腐蚀暗斑并精准锁住外边缘，同时在重度离焦（`sigma = 12, w_edge = 29 px`）下自动放宽。
+- **亚像素定界与确定性 RANSAC + Taubin + Gauss-Newton 拟合**：
+  - 180 射线极坐标重采样 + 循环 3-tap 切向平滑 + 1D 径向高斯滤波 + 3 点抛物线亚像素插值；
+  - 采用大张角三点确定性 `ransacInitCircle` 初始化器（彻底解决部分遮挡质心偏移），结合修正 Chernov Taubin 与 10 轮 Gauss-Newton 几何正交精化，迭代 MAD 剔除离散污点与孤立缺口。
+- **五重物理与几何防伪门控**：
+  1. 界内射线及内点率门槛（`ib_cnt >= 72`、`inlier >= 48`、`inl_ratio >= 0.55`）；
+  2. 相对圆度硬门槛（`frms <= max(0.75, 0.032 * R)`），拦阻内部污渍团并兼容边角像散小圆；
+  3. 2 次/4 次谐波形状防伪（椭圆度 `e2 <= 0.06`、方形度 `e4 <= 0.035`），拒识方形、矩形与菱形；
+  4. 8 扇区 360° 封闭性校验（允许最多 2 个局部遮挡扇区，拦截直线台阶与单侧光斑）；
+  5. **一阶背景平面去趋势环形对比度校验**：沿最终内点角度采样内环、120°×8 径采样外环并扣除一阶平面（`contrast >= 7.0`、`snr >= 3.6`、`core_ok >= 0.72`），并以 `plane_span > 0.85 * contrast + 8.0 && out_mad > 0.08 * plane_span` 拦截大台阶虚坡（同时放行真线性光照渐变与空心亮环）；缺失 2 扇区时触发加严 SNR/均匀度护栏。
+- **综合质量与拓扑打分**：综合几何圆度、对数压缩 SNR、尺度权重、视场中心距离惩罚、实心核奖励及 `[4R, 30R]` 正交/斜交十字臂探测，稳定胜出多点视野中的主十字中心圆。
+
+### 阶段 3：高分辨率自适应诊断标注（`drawCircleDiagnostic`）
+- 按 `ui_scale = clamp(min(W, H) / 1024.0, 1.0, 2.8)` 自适应缩放字体、标记线宽与左上角半透明 HUD 面板，亚像素内点以亮黄色散点精准描绘拟合边界（避免缺口处拉直线），并对标签位置执行边界防裁剪钳制。
