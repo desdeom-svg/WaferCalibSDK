@@ -8,13 +8,107 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <iomanip>
 #include <limits>
+#include <mutex>
 #include <set>
+#include <sstream>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 namespace {
+
+/**
+ * @brief 按需诊断日志写入器：仅当设置环境变量 WAFER_EDGE_CIRCLE_LOG 时写盘，平时零开销。
+ */
+class DiagLog {
+public:
+    DiagLog() {
+        const std::string log_path = getEnvLogPath();
+        if (!log_path.empty()) {
+            enabled_ = true;
+            path_ = log_path;
+        }
+    }
+
+    ~DiagLog() {
+        flush();
+    }
+
+    bool enabled() const {
+        return enabled_;
+    }
+
+    std::ostringstream& stream() {
+        return oss_;
+    }
+
+    void flush() {
+        if (!enabled_) {
+            return;
+        }
+        static std::mutex s_log_mutex;
+        std::lock_guard<std::mutex> lock(s_log_mutex);
+        std::ofstream ofs(path_, std::ios::out | std::ios::app);
+        if (!ofs.is_open()) {
+            return;
+        }
+        std::time_t now = std::time(nullptr);
+        std::tm tm_now{};
+#ifdef _WIN32
+        localtime_s(&tm_now, &now);
+#else
+        localtime_r(&now, &tm_now);
+#endif
+        char time_buf[32] = {0};
+        std::strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", &tm_now);
+        ofs << "[" << time_buf << "]\n" << oss_.str() << "\n";
+    }
+
+private:
+    static std::string getEnvLogPath() {
+#ifdef _WIN32
+        char* buf = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&buf, &len, "WAFER_EDGE_CIRCLE_LOG") == 0 && buf != nullptr) {
+            std::string val(buf);
+            std::free(buf);
+            return val;
+        }
+        return {};
+#else
+        const char* val = std::getenv("WAFER_EDGE_CIRCLE_LOG");
+        return (val != nullptr) ? std::string(val) : std::string();
+#endif
+    }
+
+    bool enabled_ = false;
+    std::string path_;
+    std::ostringstream oss_;
+};
+
+struct View7DiagInfo {
+    int dp_pts_count = 0;
+    double min_depth_mm = 0.0;
+    double max_depth_mm = 0.0;
+    double g_raw_ref = 0.0;
+    double g_ref = 0.0;
+    double s_ref = 0.0;
+    double rough_floor = 0.0;
+};
+
+struct NotchAngleDiag {
+    int std_valid_sections = 0;
+    std::array<int, 8> std_crossings{};
+    bool used_fallback = false;
+    int fallback_valid_sections = 0;
+    double max_depth_mm = 0.0;
+};
 
 using Points = std::vector<cv::Point2d>;
 
@@ -392,7 +486,7 @@ bool extractPolarStrip(
 }
 
 /**
- * @brief 计算径向精细一阶导数与 O(1) 前缀和中尺度区域阶跃（可选计算单侧局部粗糙度）。
+ * @brief 计算径向精细一阶导数与 O(1) 前缀和中尺度区域阶跃（可选计算单侧/外侧局部粗糙度）。
  */
 void computeRadialFeatures(
     const cv::Mat& strip,
@@ -403,7 +497,8 @@ void computeRadialFeatures(
     cv::Mat& sm_out,
     cv::Mat& grad_out,
     cv::Mat& step_out,
-    cv::Mat* min_rough_out
+    cv::Mat* min_rough_out,
+    cv::Mat* outer_rough_out = nullptr
 ) {
     const int n_th = strip.rows;
     const int s_len = strip.cols;
@@ -420,15 +515,20 @@ void computeRadialFeatures(
     }
 
     step_out = cv::Mat::zeros(n_th, s_len, CV_32FC1);
+    const bool need_rough = (min_rough_out != nullptr || outer_rough_out != nullptr);
     if (min_rough_out != nullptr) {
         min_rough_out->create(n_th, s_len, CV_32FC1);
         min_rough_out->setTo(cv::Scalar(10.0f));
+    }
+    if (outer_rough_out != nullptr) {
+        outer_rough_out->create(n_th, s_len, CV_32FC1);
+        outer_rough_out->setTo(cv::Scalar(10.0f));
     }
 
     std::vector<double> pref_s(s_len + 1, 0.0);
     std::vector<double> pref_g;
     std::vector<double> pref_gs;
-    if (min_rough_out != nullptr) {
+    if (need_rough) {
         pref_g.resize(s_len + 1, 0.0);
         pref_gs.resize(s_len + 1, 0.0);
     }
@@ -455,14 +555,14 @@ void computeRadialFeatures(
         }
 
         pref_s[0] = 0.0;
-        if (min_rough_out != nullptr) {
+        if (need_rough) {
             pref_g[0] = 0.0;
             pref_gs[0] = 0.0;
         }
         for (int c = 0; c < s_len; ++c) {
             const int c_clamped = std::max(idx0, std::min(idx1, c));
             pref_s[c + 1] = pref_s[c] + static_cast<double>(s_ptr[c_clamped]);
-            if (min_rough_out != nullptr) {
+            if (need_rough) {
                 pref_g[c + 1] = pref_g[c] + static_cast<double>(std::abs(g_ptr[c]));
                 pref_gs[c + 1] = pref_gs[c] + static_cast<double>(g_ptr[c]);
             }
@@ -470,6 +570,7 @@ void computeRadialFeatures(
 
         float* step_row = step_out.ptr<float>(ri);
         float* rough_row = (min_rough_out != nullptr) ? min_rough_out->ptr<float>(ri) : nullptr;
+        float* outer_row = (outer_rough_out != nullptr) ? outer_rough_out->ptr<float>(ri) : nullptr;
 
         for (int c = off_s; c < s_len - off_s; ++c) {
             const int l0 = std::max(0, c - gap - win_med);
@@ -481,7 +582,7 @@ void computeRadialFeatures(
             const double mean_right = (pref_s[r1] - pref_s[r0]) / static_cast<double>(r1 - r0);
             step_row[c] = static_cast<float>(mean_right - mean_left);
 
-            if (rough_row != nullptr) {
+            if (need_rough) {
                 // 使用有符号/绝对梯度前缀和差值计算单侧非单调振荡粗糙度，对单调斜坡零惩罚而仅抑制周期性车刀纹与振荡噪点
                 const int rl0 = std::max(0, c - gap - win_rough);
                 const int rl1 = std::max(rl0 + 1, c - gap);
@@ -495,7 +596,12 @@ void computeRadialFeatures(
                     0.0,
                     (pref_g[rr1] - pref_g[rr0]) - std::abs(pref_gs[rr1] - pref_gs[rr0])
                 ) / static_cast<double>(rr1 - rr0);
-                rough_row[c] = static_cast<float>(std::min(r_left, r_right));
+                if (rough_row != nullptr) {
+                    rough_row[c] = static_cast<float>(std::min(r_left, r_right));
+                }
+                if (outer_row != nullptr) {
+                    outer_row[c] = static_cast<float>(r_left);
+                }
             }
         }
     }
@@ -1365,7 +1471,7 @@ bool selectConsensusForPolarity(
 }
 
 /**
- * @brief View 7 全局最优单一连续轮廓提取（Polar-DP + 单侧平坦度加权 + 正常弧先验）。
+ * @brief View 7 全局最优单一连续轮廓提取（Polar-DP + 外侧粗糙度/同极性阶跃门控 + 正常弧先验）。
  *        同时输出图像坐标点集与世界坐标点集（严格按原图横坐标 X 升序排列）。
  */
 bool extractView7ProfileDP(
@@ -1375,7 +1481,8 @@ bool extractView7ProfileDP(
     int pol,
     double scale_mm_per_px,
     Points& out_world_pts,
-    Points& out_img_pts
+    Points& out_img_pts,
+    View7DiagInfo* out_diag = nullptr
 ) {
     out_world_pts.clear();
     out_img_pts.clear();
@@ -1385,7 +1492,7 @@ bool extractView7ProfileDP(
     PolarStripData ps;
     if (!extractPolarStrip(
             image7, stage7, ref_center, scale_mm_per_px,
-            n_th, false, true, -0.35, 1.50, seed_circle[2], ps)) {
+            n_th, false, true, -0.35, 2.20, seed_circle[2], ps)) {
         return false;
     }
 
@@ -1399,7 +1506,9 @@ bool extractView7ProfileDP(
     cv::Mat grad_raw;
     cv::Mat step_raw;
     cv::Mat min_rough;
-    computeRadialFeatures(ps.strip, ps.valid, sigma_r, win_med, gap, sm, grad_raw, step_raw, &min_rough);
+    cv::Mat outer_rough;
+    computeRadialFeatures(ps.strip, ps.valid, sigma_r, win_med, gap, sm, grad_raw, step_raw, &min_rough, &outer_rough);
+    const cv::Mat& active_rough = (pol > 0) ? outer_rough : min_rough;
 
     const double r_seed_px = seed_circle[2] / scale_mm_per_px;
     std::vector<double> depth_mm(s_len);
@@ -1407,21 +1516,30 @@ bool extractView7ProfileDP(
         depth_mm[c] = (r_seed_px - (ps.r0_px - ps.s_grid[c])) * scale_mm_per_px;
     }
 
-    // 确定有效行起止范围 [r_start, r_end]
+    // 确定有效行起止范围 [r_start, r_end]，同时收集未加权参考梯度，使粗糙度加权对曝光波动完全尺度不变
     const int min_row_valid = std::max(20, s_len / 2);
     int r_start = -1;
     int r_end = -1;
     std::vector<float> valid_rough_vals;
+    std::vector<float> gz_raw_pos;
+    double max_raw_g_all = 0.0;
     valid_rough_vals.reserve(static_cast<size_t>(n_th * s_len / 2));
+    gz_raw_pos.reserve(static_cast<size_t>(n_th * 64));
 
     for (int ri = 0; ri < n_th; ++ri) {
         const unsigned char* v_ptr = ps.valid.ptr<unsigned char>(ri);
-        const float* mr_ptr = min_rough.ptr<float>(ri);
+        const float* mr_ptr = active_rough.ptr<float>(ri);
+        const float* g_ptr = grad_raw.ptr<float>(ri);
         int v_cnt = 0;
         for (int c = 0; c < s_len; ++c) {
             if (v_ptr[c] != 0) {
                 ++v_cnt;
                 valid_rough_vals.push_back(mr_ptr[c]);
+                const float g_pos = static_cast<float>(std::max(0.0, static_cast<double>(g_ptr[c]) * pol));
+                max_raw_g_all = std::max(max_raw_g_all, static_cast<double>(g_pos));
+                if (std::abs(depth_mm[c]) < 0.15 && g_pos > 0.0f) {
+                    gz_raw_pos.push_back(g_pos);
+                }
             }
         }
         if (v_cnt >= min_row_valid) {
@@ -1435,8 +1553,12 @@ bool extractView7ProfileDP(
         return false;
     }
 
+    const double g_raw_ref = (gz_raw_pos.size() >= 10)
+        ? std::max(1.0, percentileLinear(std::move(gz_raw_pos), 0.95))
+        : std::max(1.0, max_raw_g_all);
     const double r_base = percentileLinear(std::move(valid_rough_vals), 0.15);
-    const double rough_floor = std::max(0.3, 1.5 * r_base);
+    const double rough_floor = std::max(0.08 * g_raw_ref, 1.5 * r_base);
+    const double rough_denom = std::max(0.15, 0.25 * g_raw_ref);
 
     cv::Mat gp(n_th, s_len, CV_32FC1, cv::Scalar(0.0f));
     cv::Mat sp(n_th, s_len, CV_32FC1, cv::Scalar(0.0f));
@@ -1450,14 +1572,14 @@ bool extractView7ProfileDP(
         const unsigned char* v_ptr = ps.valid.ptr<unsigned char>(ri);
         const float* g_ptr = grad_raw.ptr<float>(ri);
         const float* st_ptr = step_raw.ptr<float>(ri);
-        const float* mr_ptr = min_rough.ptr<float>(ri);
+        const float* mr_ptr = active_rough.ptr<float>(ri);
         float* gp_row = gp.ptr<float>(ri);
         float* sp_row = sp.ptr<float>(ri);
 
         for (int c = 0; c < s_len; ++c) {
             if (v_ptr[c] != 0) {
                 const double excess = std::max(0.0, static_cast<double>(mr_ptr[c]) - rough_floor);
-                const double qw = 1.0 / (1.0 + (excess / 0.8) * (excess / 0.8));
+                const double qw = 1.0 / (1.0 + (excess / rough_denom) * (excess / rough_denom));
                 const float g_val = static_cast<float>(std::max(0.0, static_cast<double>(g_ptr[c]) * pol) * qw);
                 const float s_val = static_cast<float>(std::max(0.0, static_cast<double>(st_ptr[c]) * pol) * qw);
                 gp_row[c] = g_val;
@@ -1501,10 +1623,15 @@ bool extractView7ProfileDP(
 
         for (int c = 0; c < s_len; ++c) {
             const double dm = depth_mm[c];
-            if (v_ptr[c] != 0 && dm >= -0.25 && dm <= 1.40) {
+            if (v_ptr[c] != 0 && dm >= -0.25 && dm <= 2.00) {
                 const double gn = std::min(static_cast<double>(gp_row[c]), 1.5 * g_ref) / g_ref;
                 const double sn = std::min(1.2, static_cast<double>(sp_row[c]) / s_ref);
-                double reward = gn * (0.30 + 0.70 * sn);
+                double reward = 0.0;
+                if (sn > 0.0 && sn < 0.10) {
+                    reward = gn * sn;
+                } else if (sn >= 0.10) {
+                    reward = gn * (0.10 + 0.90 * sn);
+                }
                 if (hit_normal && dm > 0.15) {
                     reward *= 0.20;
                 }
@@ -1657,6 +1784,23 @@ bool extractView7ProfileDP(
         out_img_pts.push_back(pair_item.first);
         out_world_pts.push_back(pair_item.second);
     }
+
+    if (out_diag != nullptr) {
+        double min_d = std::numeric_limits<double>::max();
+        double max_d = -std::numeric_limits<double>::max();
+        for (const auto& wp : out_world_pts) {
+            const double dm = seed_circle[2] - std::hypot(wp.x - seed_circle[0], wp.y - seed_circle[1]);
+            min_d = std::min(min_d, dm);
+            max_d = std::max(max_d, dm);
+        }
+        out_diag->dp_pts_count = static_cast<int>(out_world_pts.size());
+        out_diag->min_depth_mm = min_d;
+        out_diag->max_depth_mm = max_d;
+        out_diag->g_raw_ref = g_raw_ref;
+        out_diag->g_ref = g_ref;
+        out_diag->s_ref = s_ref;
+        out_diag->rough_floor = rough_floor;
+    }
     return true;
 }
 
@@ -1750,39 +1894,126 @@ double calcNotchAngle(
     const Points& world7,
     const Points& img7,
     const cv::Vec3d& circle,
-    int width
+    int width,
+    NotchAngleDiag* out_diag = nullptr
 ) {
     std::vector<double> angles;
     std::vector<double> depths;
     angles.reserve(world7.size());
     depths.reserve(world7.size());
 
+    double max_depth_mm = 0.0;
     for (const auto& q : world7) {
+        const double d = circle[2] - std::hypot(q.x - circle[0], q.y - circle[1]);
         angles.push_back(std::atan2(q.x - circle[0], circle[1] - q.y) * 180.0 / CV_PI);
-        depths.push_back(circle[2] - std::hypot(q.x - circle[0], q.y - circle[1]));
+        depths.push_back(d);
+        max_depth_mm = std::max(max_depth_mm, d);
     }
 
-    std::vector<double> midpoints;
     const double max_gap_x = 16.0 * static_cast<double>(std::max(1, width / 1024));
-    for (int section = 3; section <= 10; ++section) {
-        const double level = static_cast<double>(section) * 0.1;
-        std::vector<double> crossings;
-        for (size_t j = 0; j + 1 < world7.size(); ++j) {
-            if ((depths[j] <= level && depths[j + 1] > level) ||
-                (depths[j] > level && depths[j + 1] <= level)) {
-                if (std::abs(img7[j + 1].x - img7[j].x) > max_gap_x) {
-                    continue;
+    auto evalSections = [&](
+        const std::vector<double>& depth_seq,
+        const std::vector<double>& levels,
+        bool allow_multi_outer,
+        std::array<int, 8>* out_cnts,
+        std::vector<double>& out_mids
+    ) {
+        out_mids.clear();
+        for (size_t li = 0; li < levels.size(); ++li) {
+            const double level = levels[li];
+            struct Crossing {
+                double ang;
+                bool rising;
+            };
+            std::vector<Crossing> crossings;
+            for (size_t j = 0; j + 1 < world7.size(); ++j) {
+                const bool is_rising = (depth_seq[j] <= level && depth_seq[j + 1] > level);
+                const bool is_falling = (depth_seq[j] > level && depth_seq[j + 1] <= level);
+                if (is_rising || is_falling) {
+                    if (std::abs(img7[j + 1].x - img7[j].x) > max_gap_x) {
+                        continue;
+                    }
+                    const double denom = depth_seq[j + 1] - depth_seq[j];
+                    if (std::abs(denom) > 1e-12) {
+                        const double ang = angles[j] + (level - depth_seq[j]) / denom * (angles[j + 1] - angles[j]);
+                        if (std::isfinite(ang)) {
+                            crossings.push_back({ang, is_rising});
+                        }
+                    }
                 }
-                const double denom = depths[j + 1] - depths[j];
-                if (std::abs(denom) > 1e-12) {
-                    crossings.push_back(
-                        angles[j] + (level - depths[j]) / denom * (angles[j + 1] - angles[j])
-                    );
+            }
+            if (out_cnts != nullptr && li < out_cnts->size()) {
+                (*out_cnts)[li] = static_cast<int>(crossings.size());
+            }
+            if (!allow_multi_outer) {
+                if (crossings.size() == 2) {
+                    out_mids.push_back((crossings[0].ang + crossings[1].ang) * 0.5);
+                }
+            } else if (crossings.size() >= 2) {
+                if (crossings.size() == 2) {
+                    out_mids.push_back((crossings[0].ang + crossings[1].ang) * 0.5);
+                } else {
+                    // 仅当存在明确上升左壁与下降右壁、且宽度落在合理 Notch 角跨度时才取最外侧壁
+                    int first_rise = -1;
+                    int last_fall = -1;
+                    for (int ci = 0; ci < static_cast<int>(crossings.size()); ++ci) {
+                        if (crossings[ci].rising && first_rise < 0) {
+                            first_rise = ci;
+                        }
+                        if (!crossings[ci].rising) {
+                            last_fall = ci;
+                        }
+                    }
+                    if (first_rise >= 0 && last_fall > first_rise) {
+                        const double span_deg = crossings[last_fall].ang - crossings[first_rise].ang;
+                        if (span_deg > 0.05 && span_deg < 3.0) {
+                            out_mids.push_back((crossings[first_rise].ang + crossings[last_fall].ang) * 0.5);
+                        }
+                    }
                 }
             }
         }
-        if (crossings.size() == 2 && std::isfinite(crossings[0]) && std::isfinite(crossings[1])) {
-            midpoints.push_back((crossings[0] + crossings[1]) * 0.5);
+    };
+
+    const std::vector<double> std_levels = {0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0};
+    std::array<int, 8> std_cnts{};
+    std::vector<double> midpoints;
+    evalSections(depths, std_levels, false, &std_cnts, midpoints);
+
+    if (out_diag != nullptr) {
+        out_diag->std_valid_sections = static_cast<int>(midpoints.size());
+        out_diag->std_crossings = std_cnts;
+        out_diag->max_depth_mm = max_depth_mm;
+    }
+
+    if (midpoints.size() < 3 && depths.size() >= 7) {
+        // 5 点中值平滑消除局部单像素毛刺后执行两级鲁棒回退
+        std::vector<double> smooth_depths = depths;
+        for (size_t i = 2; i + 2 < depths.size(); ++i) {
+            std::array<double, 5> win = {
+                depths[i - 2], depths[i - 1], depths[i], depths[i + 1], depths[i + 2]
+            };
+            std::sort(win.begin(), win.end());
+            smooth_depths[i] = win[2];
+        }
+
+        std::vector<double> fb_mids;
+        evalSections(smooth_depths, std_levels, true, nullptr, fb_mids);
+        if (fb_mids.size() < 3 && max_depth_mm >= 0.30) {
+            std::vector<double> adapt_levels(8);
+            const double lo_d = std::max(0.15, 0.25 * max_depth_mm);
+            const double hi_d = std::max(lo_d + 0.10, 0.80 * max_depth_mm);
+            for (int k = 0; k < 8; ++k) {
+                adapt_levels[k] = lo_d + (hi_d - lo_d) * static_cast<double>(k) / 7.0;
+            }
+            evalSections(smooth_depths, adapt_levels, true, nullptr, fb_mids);
+        }
+        if (fb_mids.size() >= 3) {
+            midpoints = std::move(fb_mids);
+            if (out_diag != nullptr) {
+                out_diag->used_fallback = true;
+                out_diag->fallback_valid_sections = static_cast<int>(midpoints.size());
+            }
         }
     }
 
@@ -1804,7 +2035,16 @@ extern "C" WAFER_API int Wafer_FindFourViewEdgeCircle(
     double pixel_size_um,
     WaferEdgeCircleResult* result
 ) {
+    DiagLog diag;
+    if (diag.enabled()) {
+        diag.stream() << std::fixed << std::setprecision(4)
+                      << "[Wafer_FindFourViewEdgeCircle] size=" << width << "x" << height
+                      << " px_um=" << pixel_size_um << "\n";
+    }
     if (!result) {
+        if (diag.enabled()) {
+            diag.stream() << "  return WAFER_ERR_INVALID_PARAM (result==null)\n";
+        }
         return WAFER_ERR_INVALID_PARAM;
     }
     const double nan = std::numeric_limits<double>::quiet_NaN();
@@ -1813,15 +2053,24 @@ extern "C" WAFER_API int Wafer_FindFourViewEdgeCircle(
     if (!image_buffers || !stage_xy_mm || width < 512 || height < 256 ||
         !std::isfinite(pixel_size_um) || pixel_size_um <= 0.0 ||
         static_cast<size_t>(width) > static_cast<size_t>(std::numeric_limits<int>::max()) / height) {
+        if (diag.enabled()) {
+            diag.stream() << "  return WAFER_ERR_INVALID_PARAM (dim/px_um)\n";
+        }
         return WAFER_ERR_INVALID_PARAM;
     }
     for (int i = 0; i < 4; ++i) {
         if (!image_buffers[i] || !std::isfinite(stage_xy_mm[2 * i]) || !std::isfinite(stage_xy_mm[2 * i + 1])) {
+            if (diag.enabled()) {
+                diag.stream() << "  return WAFER_ERR_INVALID_PARAM (view=" << i << ")\n";
+            }
             return WAFER_ERR_INVALID_PARAM;
         }
     }
     if (!(stage_xy_mm[0] > stage_xy_mm[4] && stage_xy_mm[2] > stage_xy_mm[6] &&
           stage_xy_mm[1] > stage_xy_mm[3] && stage_xy_mm[5] > stage_xy_mm[7])) {
+        if (diag.enabled()) {
+            diag.stream() << "  return WAFER_ERR_INVALID_PARAM (stage orientation)\n";
+        }
         return WAFER_ERR_INVALID_PARAM;
     }
 
@@ -1849,6 +2098,14 @@ extern "C" WAFER_API int Wafer_FindFourViewEdgeCircle(
             }
         });
 
+        if (diag.enabled()) {
+            diag.stream() << "  arc_counts pos/neg:";
+            for (int i = 0; i < 4; ++i) {
+                diag.stream() << " V" << i << "=" << pos_arcs[i].size() << "/" << neg_arcs[i].size();
+            }
+            diag.stream() << "\n";
+        }
+
         ConsensusResult chosen;
         if (!selectConsensusForPolarity(pos_arcs, images, stage_xy_mm, 1, approx_center, r0_mm, pixel_size_um, chosen) &&
             !selectConsensusForPolarity(neg_arcs, images, stage_xy_mm, -1, approx_center, r0_mm, pixel_size_um, chosen)) {
@@ -1859,14 +2116,30 @@ extern "C" WAFER_API int Wafer_FindFourViewEdgeCircle(
                     break;
                 }
             }
-            return any_found ? WAFER_ERR_FITTING_FAILED : WAFER_ERR_FEATURE_NOT_FOUND;
+            const int err = any_found ? WAFER_ERR_FITTING_FAILED : WAFER_ERR_FEATURE_NOT_FOUND;
+            if (diag.enabled()) {
+                diag.stream() << "  consensus failed -> rc=" << err << "\n";
+            }
+            return err;
         }
 
         *result = {chosen.circle[0], chosen.circle[1], chosen.circle[2], chosen.rms_um, chosen.max_um};
+        if (diag.enabled()) {
+            diag.stream() << "  SUCCESS pol=" << chosen.polarity
+                          << " center=(" << chosen.circle[0] << ", " << chosen.circle[1] << ")"
+                          << " R=" << chosen.circle[2]
+                          << " rms_um=" << chosen.rms_um << " max_um=" << chosen.max_um << "\n";
+        }
         return WAFER_SUCCESS;
-    } catch (const cv::Exception&) {
+    } catch (const cv::Exception& ex) {
+        if (diag.enabled()) {
+            diag.stream() << "  cv::Exception: " << ex.what() << "\n";
+        }
         return WAFER_ERR_UNKNOWN;
     } catch (...) {
+        if (diag.enabled()) {
+            diag.stream() << "  unknown exception\n";
+        }
         return WAFER_ERR_UNKNOWN;
     }
 }
@@ -1879,7 +2152,16 @@ extern "C" WAFER_API int Wafer_FindEightViewEdgeCircle(
     double pixel_size_um,
     WaferEightViewEdgeCircleResult* result
 ) {
+    DiagLog diag;
+    if (diag.enabled()) {
+        diag.stream() << std::fixed << std::setprecision(4)
+                      << "[Wafer_FindEightViewEdgeCircle] size=" << width << "x" << height
+                      << " px_um=" << pixel_size_um << "\n";
+    }
     if (!result) {
+        if (diag.enabled()) {
+            diag.stream() << "  return WAFER_ERR_INVALID_PARAM (result==null)\n";
+        }
         return WAFER_ERR_INVALID_PARAM;
     }
     const double nan = std::numeric_limits<double>::quiet_NaN();
@@ -1888,16 +2170,32 @@ extern "C" WAFER_API int Wafer_FindEightViewEdgeCircle(
     if (!image_buffers || !stage_xy_mm || width < 512 || height < 512 ||
         !std::isfinite(pixel_size_um) || pixel_size_um <= 0.0 ||
         static_cast<size_t>(width) > static_cast<size_t>(std::numeric_limits<int>::max()) / height) {
+        if (diag.enabled()) {
+            diag.stream() << "  return WAFER_ERR_INVALID_PARAM (dim/px_um)\n";
+        }
         return WAFER_ERR_INVALID_PARAM;
     }
     for (int i = 0; i < 8; ++i) {
         if (!image_buffers[i] || !std::isfinite(stage_xy_mm[2 * i]) || !std::isfinite(stage_xy_mm[2 * i + 1])) {
+            if (diag.enabled()) {
+                diag.stream() << "  return WAFER_ERR_INVALID_PARAM (view=" << i << ")\n";
+            }
             return WAFER_ERR_INVALID_PARAM;
         }
+    }
+    if (diag.enabled()) {
+        diag.stream() << "  stage_xy:";
+        for (int i = 0; i < 8; ++i) {
+            diag.stream() << " V" << i << "=(" << stage_xy_mm[2 * i] << "," << stage_xy_mm[2 * i + 1] << ")";
+        }
+        diag.stream() << "\n";
     }
     if (!(stage_xy_mm[0] > stage_xy_mm[4] && stage_xy_mm[2] > stage_xy_mm[6] &&
           stage_xy_mm[1] > stage_xy_mm[3] && stage_xy_mm[5] > stage_xy_mm[7] &&
           stage_xy_mm[8] > stage_xy_mm[10] && stage_xy_mm[13] > stage_xy_mm[15])) {
+        if (diag.enabled()) {
+            diag.stream() << "  return WAFER_ERR_INVALID_PARAM (stage orientation)\n";
+        }
         return WAFER_ERR_INVALID_PARAM;
     }
 
@@ -1928,6 +2226,14 @@ extern "C" WAFER_API int Wafer_FindEightViewEdgeCircle(
             }
         });
 
+        if (diag.enabled()) {
+            diag.stream() << "  base_arc_counts pos/neg:";
+            for (int i = 0; i < 7; ++i) {
+                diag.stream() << " V" << i << "=" << pos_arcs[i].size() << "/" << neg_arcs[i].size();
+            }
+            diag.stream() << "\n";
+        }
+
         ConsensusResult chosen;
         if (!selectConsensusForPolarity(pos_arcs, base_images, stage_xy_mm, 1, approx_center, r0_mm, pixel_size_um, chosen) &&
             !selectConsensusForPolarity(neg_arcs, base_images, stage_xy_mm, -1, approx_center, r0_mm, pixel_size_um, chosen)) {
@@ -1938,14 +2244,38 @@ extern "C" WAFER_API int Wafer_FindEightViewEdgeCircle(
                     break;
                 }
             }
-            return any_found ? WAFER_ERR_FITTING_FAILED : WAFER_ERR_FEATURE_NOT_FOUND;
+            const int err = any_found ? WAFER_ERR_FITTING_FAILED : WAFER_ERR_FEATURE_NOT_FOUND;
+            if (diag.enabled()) {
+                diag.stream() << "  7-view consensus failed -> rc=" << err << "\n";
+            }
+            return err;
+        }
+
+        if (diag.enabled()) {
+            diag.stream() << "  seed_consensus pol=" << chosen.polarity
+                          << " center=(" << chosen.circle[0] << ", " << chosen.circle[1] << ")"
+                          << " R=" << chosen.circle[2]
+                          << " rms_um=" << chosen.rms_um << "\n";
         }
 
         const cv::Mat image7(height, width, CV_8UC1, const_cast<unsigned char*>(image_buffers[7]));
         Points world7;
         Points img7;
-        if (!extractView7ProfileDP(image7, stage_xy_mm + 14, chosen.circle, chosen.polarity, scale, world7, img7)) {
+        View7DiagInfo v7_diag;
+        if (!extractView7ProfileDP(
+                image7, stage_xy_mm + 14, chosen.circle, chosen.polarity, scale,
+                world7, img7, diag.enabled() ? &v7_diag : nullptr)) {
+            if (diag.enabled()) {
+                diag.stream() << "  extractView7ProfileDP failed -> rc=" << WAFER_ERR_FEATURE_NOT_FOUND << "\n";
+            }
             return WAFER_ERR_FEATURE_NOT_FOUND;
+        }
+
+        if (diag.enabled()) {
+            diag.stream() << "  view7_dp pts=" << v7_diag.dp_pts_count
+                          << " depth=[" << v7_diag.min_depth_mm << ", " << v7_diag.max_depth_mm << "]mm"
+                          << " g_raw_ref=" << v7_diag.g_raw_ref << " g_ref=" << v7_diag.g_ref
+                          << " s_ref=" << v7_diag.s_ref << " rough_floor=" << v7_diag.rough_floor << "\n";
         }
 
         double left_x = -1.0;
@@ -1964,7 +2294,15 @@ extern "C" WAFER_API int Wafer_FindEightViewEdgeCircle(
             }
         }
         normal7 = cleanRadialOutliers(normal7, chosen.circle, scale);
+        if (diag.enabled()) {
+            diag.stream() << "  findNotchSpan has_notch=" << (has_notch ? 1 : 0)
+                          << " x=[" << left_x << ", " << right_x << "]"
+                          << " normal7_pts=" << normal7.size() << "\n";
+        }
         if (normal7.size() < 20) {
+            if (diag.enabled()) {
+                diag.stream() << "  normal7 insufficient (<20) -> rc=" << WAFER_ERR_FEATURE_NOT_FOUND << "\n";
+            }
             return WAFER_ERR_FEATURE_NOT_FOUND;
         }
 
@@ -1973,6 +2311,9 @@ extern "C" WAFER_API int Wafer_FindEightViewEdgeCircle(
 
         cv::Vec3d circle8;
         if (!fitCircleGroups(groups8, circle8)) {
+            if (diag.enabled()) {
+                diag.stream() << "  fitCircleGroups(8) failed -> rc=" << WAFER_ERR_FITTING_FAILED << "\n";
+            }
             return WAFER_ERR_FITTING_FAILED;
         }
 
@@ -1989,15 +2330,40 @@ extern "C" WAFER_API int Wafer_FindEightViewEdgeCircle(
         }
         const double rms = std::sqrt(mse) * 1000.0;
         if (!std::isfinite(rms) || rms > 100.0 * pixel_size_um) {
+            if (diag.enabled()) {
+                diag.stream() << "  rms check failed rms_um=" << rms
+                              << " limit_um=" << (100.0 * pixel_size_um) << "\n";
+            }
             return WAFER_ERR_FITTING_FAILED;
         }
 
-        const double angle = has_notch ? calcNotchAngle(world7, img7, circle8, width) : nan;
+        NotchAngleDiag angle_diag;
+        const double angle = has_notch
+            ? calcNotchAngle(world7, img7, circle8, width, diag.enabled() ? &angle_diag : nullptr)
+            : nan;
         *result = {circle8[0], circle8[1], circle8[2], rms, maximum * 1000.0, angle};
+        if (diag.enabled()) {
+            diag.stream() << "  calcNotchAngle max_d=" << angle_diag.max_depth_mm
+                          << " std_valid=" << angle_diag.std_valid_sections << " crossings=[";
+            for (int k = 0; k < 8; ++k) {
+                diag.stream() << (k > 0 ? "," : "") << angle_diag.std_crossings[k];
+            }
+            diag.stream() << "] fallback=" << (angle_diag.used_fallback ? 1 : 0)
+                          << "(" << angle_diag.fallback_valid_sections << ")\n"
+                          << "  SUCCESS final center=(" << circle8[0] << ", " << circle8[1] << ")"
+                          << " R=" << circle8[2] << " rms_um=" << rms << " max_um=" << (maximum * 1000.0)
+                          << " angle_deg=" << angle << "\n";
+        }
         return WAFER_SUCCESS;
-    } catch (const cv::Exception&) {
+    } catch (const cv::Exception& ex) {
+        if (diag.enabled()) {
+            diag.stream() << "  cv::Exception: " << ex.what() << "\n";
+        }
         return WAFER_ERR_UNKNOWN;
     } catch (...) {
+        if (diag.enabled()) {
+            diag.stream() << "  unknown exception\n";
+        }
         return WAFER_ERR_UNKNOWN;
     }
 }
